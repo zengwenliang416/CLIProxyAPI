@@ -46,17 +46,6 @@ export const isNonChatProbeModel = (name: string): boolean => {
   return NON_CHAT_PROBE_MARKERS.some((marker) => id.includes(marker));
 };
 
-const modelUsesMaxCompletionTokens = (model: string, models: ModelEntryInput[]): boolean => {
-  const trimmed = model.trim().toLowerCase();
-  if (!trimmed) return false;
-  return models.some((entry) => {
-    if (entry.useMaxCompletionTokens !== true) return false;
-    const name = (entry.name ?? '').trim().toLowerCase();
-    const alias = (entry.alias ?? '').trim().toLowerCase();
-    return name === trimmed || (alias !== '' && alias === trimmed);
-  });
-};
-
 const openAIProbeBody = (model: string, useMaxCompletionTokens: boolean) => ({
   model,
   messages: [{ role: 'user', content: 'Hi' }],
@@ -107,6 +96,24 @@ export const pickConnectivityModel = (
     if (!isNonChatProbeModel(name)) return name;
   }
   return fallback;
+};
+
+// Match the backend compatibility helper: trim, strip the last parenthesized suffix,
+// and compare names before aliases without changing the model sent by pickModel.
+const resolveModelConfig = (model: string, models: ModelEntryInput[]) => {
+  const normalize = (value: string): string => {
+    const trimmed = value.trim();
+    const lastOpen = trimmed.lastIndexOf('(');
+    return (lastOpen !== -1 && trimmed.endsWith(')') ? trimmed.slice(0, lastOpen) : trimmed)
+      .trim()
+      .toLowerCase();
+  };
+  const normalized = normalize(model);
+  if (!normalized) return undefined;
+  return (
+    models.find((entry) => normalize(entry.name) === normalized) ??
+    models.find((entry) => normalize(entry.alias ?? '') === normalized)
+  );
 };
 
 const resolveBearerToken = (headers: Record<string, string>): string => {
@@ -214,7 +221,9 @@ export function useConnectivityTest(
 
   const signature = useMemo(() => {
     const h = formHeaders.map((it) => `${it.key}:${it.value}`).join('|');
-    const m = models.map((it) => `${it.name}:${it.alias ?? ''}`).join('|');
+    const m = models
+      .map((it) => `${it.name}:${it.alias ?? ''}:${it.useMaxCompletionTokens === true}`)
+      .join('|');
     return [
       baseUrl,
       proxyUrl ?? '',
@@ -284,8 +293,11 @@ export function useConnectivityTest(
         });
         return false;
       }
+      // Mirrors helps.ShouldUseMaxCompletionTokensForModel: an opted-in model
+      // (name before alias) or the official api.openai.com host.
       const useMaxCompletionTokens =
-        isOfficialOpenAIBaseURL(trimmedBase) || modelUsesMaxCompletionTokens(model, models);
+        resolveModelConfig(model, models)?.useMaxCompletionTokens === true ||
+        isOfficialOpenAIBaseURL(trimmedBase);
 
       const headerObj: Record<string, string> = {
         'Content-Type': 'application/json',
