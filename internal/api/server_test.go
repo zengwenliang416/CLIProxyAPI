@@ -2144,6 +2144,7 @@ func TestModelsWithClientVersionReturnsCodexCatalog(t *testing.T) {
 			MaxCompletionTokens: 64000,
 			Thinking:            &registry.ThinkingSupport{Levels: []string{"low", "medium", "high", "xhigh"}},
 		},
+		{ID: "gpt-6.1-sol", Object: "model", OwnedBy: "openai", Type: "openai"},
 		{
 			ID:            "custom-codex-model-test",
 			Object:        "model",
@@ -2204,11 +2205,14 @@ func TestModelsWithClientVersionReturnsCodexCatalog(t *testing.T) {
 	}
 
 	var gpt55 map[string]any
+	var sol map[string]any
 	var custom map[string]any
 	for _, model := range resp.Models {
 		switch slug, _ := model["slug"].(string); slug {
 		case "gpt-5.5":
 			gpt55 = model
+		case "gpt-6.1-sol":
+			sol = model
 		case "custom-codex-model-test":
 			custom = model
 		}
@@ -2225,9 +2229,22 @@ func TestModelsWithClientVersionReturnsCodexCatalog(t *testing.T) {
 	if got, _ := gpt55["max_tokens"].(float64); got != 64000 {
 		t.Fatalf("gpt-5.5 max_tokens = %v, want 64000", gpt55["max_tokens"])
 	}
-	serviceTiers, ok := gpt55["service_tiers"].([]any)
-	if !ok || len(serviceTiers) != 1 {
-		t.Fatalf("expected gpt-5.5 priority service tier, got %#v", gpt55["service_tiers"])
+	// A pure Codex model passes its template service tiers through unchanged.
+	// gpt-6.1-sol carries the priority tier in the template, so dropping tiers
+	// for pure Codex models fails here.
+	wantServiceTiers := codexClientTestTemplateServiceTiers(t, "gpt-5.5")
+	if serviceTiers, ok := gpt55["service_tiers"].([]any); !ok || !reflect.DeepEqual(serviceTiers, wantServiceTiers) {
+		t.Fatalf("gpt-5.5 service_tiers = %#v, want template tiers %#v", gpt55["service_tiers"], wantServiceTiers)
+	}
+	if sol == nil {
+		t.Fatal("expected gpt-6.1-sol codex catalog entry")
+	}
+	wantSolTiers := codexClientTestTemplateServiceTiers(t, "gpt-6.1-sol")
+	if len(wantSolTiers) == 0 {
+		t.Fatal("gpt-6.1-sol template must carry a service tier for this check")
+	}
+	if serviceTiers, ok := sol["service_tiers"].([]any); !ok || !reflect.DeepEqual(serviceTiers, wantSolTiers) {
+		t.Fatalf("gpt-6.1-sol service_tiers = %#v, want template tiers %#v", sol["service_tiers"], wantSolTiers)
 	}
 	if custom == nil {
 		t.Fatal("expected custom model codex catalog entry")
@@ -2579,6 +2596,27 @@ func codexClientTestMaxTemplatePriority(t *testing.T) int {
 		}
 	}
 	return maxPriority
+}
+
+func codexClientTestTemplateServiceTiers(t *testing.T, slug string) []any {
+	t.Helper()
+	var payload struct {
+		Models []map[string]any `json:"models"`
+	}
+	if err := json.Unmarshal(registry.GetCodexClientModelsJSON(), &payload); err != nil {
+		t.Fatalf("parse Codex client model templates: %v", err)
+	}
+	for _, model := range payload.Models {
+		if model["slug"] == slug {
+			tiers, ok := model["service_tiers"].([]any)
+			if !ok {
+				t.Fatalf("template %s service_tiers = %#v, want a list", slug, model["service_tiers"])
+			}
+			return tiers
+		}
+	}
+	t.Fatalf("template %s not found", slug)
+	return nil
 }
 
 func assertCodexNullableCatalogField(t *testing.T, model map[string]any, key string) {
