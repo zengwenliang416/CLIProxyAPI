@@ -6,14 +6,11 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
-
-const openAIDecisionsAlt = "decisions"
 
 func writeDecisionsInvalidRequest(c *gin.Context, message string) {
 	c.JSON(http.StatusBadRequest, handlers.ErrorResponse{
@@ -58,18 +55,23 @@ func validateDecisionsRequest(raw []byte) string {
 }
 
 // decisionsExecutionRoute selects the Decisions transport for a model.
-// Models served only by Copilot accounts, or not registered locally (Home
-// mode), use the native Copilot Decisions protocol. Models served by any other
-// provider use the Responses-format passthrough that Codex and OpenAI
-// compatible executors forward to their /decisions endpoint.
-func decisionsExecutionRoute(model string) (entryProtocol, alt string) {
+// Models with a credential that declares Decisions support use the native
+// Decisions protocol. Otherwise, models served by a Codex or OpenAI-compatible
+// account use the Responses-format passthrough that those executors forward to
+// their /decisions endpoint. Remaining models, including models not registered
+// locally (Home mode), use the native protocol.
+func (h *OpenAIAPIHandler) decisionsExecutionRoute(model string) (entryProtocol, alt string) {
+	native := translator.FormatOpenAIDecisions.String()
+	if h.AuthManager != nil && len(h.AuthManager.DecisionsProvidersForModel(model)) != 0 {
+		return native, ""
+	}
 	providers := handlers.RegisteredModelProviders(model, thinking.ParseSuffix(model).ModelName)
 	for _, provider := range providers {
-		if !strings.EqualFold(strings.TrimSpace(provider), copilot.Provider) {
-			return constant.OpenaiResponse, openAIDecisionsAlt
+		if handlers.IsDecisionsPassthroughProvider(provider) {
+			return constant.OpenaiResponse, handlers.DecisionsPassthroughAlt
 		}
 	}
-	return translator.FormatOpenAIDecisions.String(), ""
+	return native, ""
 }
 
 // Decisions handles POST /v1/decisions as a non-streaming structured decision
@@ -92,7 +94,7 @@ func (h *OpenAIAPIHandler) Decisions(c *gin.Context) {
 		}
 	}
 	model := strings.TrimSpace(ojson.GetBytes(raw, "model").String())
-	entryProtocol, alt := decisionsExecutionRoute(model)
+	entryProtocol, alt := h.decisionsExecutionRoute(model)
 
 	c.Header("Content-Type", "application/json")
 	ctx, cancel := h.GetContextWithCancel(h, c, c.Request.Context())

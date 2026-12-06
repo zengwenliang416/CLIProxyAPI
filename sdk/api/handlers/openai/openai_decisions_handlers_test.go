@@ -181,13 +181,19 @@ func TestDecisionsNonStreamingKeepAlive(t *testing.T) {
 }
 
 type decisionsCaptureExecutor struct {
+	provider     string
 	alt          string
 	sourceFormat string
 	payload      []byte
 	calls        int
 }
 
-func (e *decisionsCaptureExecutor) Identifier() string { return "decisions-test-provider" }
+func (e *decisionsCaptureExecutor) Identifier() string {
+	if e.provider != "" {
+		return e.provider
+	}
+	return "codex"
+}
 
 func (e *decisionsCaptureExecutor) Execute(_ context.Context, _ *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (coreexecutor.Response, error) {
 	e.calls++
@@ -258,6 +264,35 @@ func TestOpenAIDecisionsExecute(t *testing.T) {
 	}
 	if strings.TrimSpace(resp.Body.String()) != `{"ok":true}` {
 		t.Fatalf("body = %s", resp.Body.String())
+	}
+}
+
+func TestOpenAIDecisionsPassthroughSkipsProvidersWithoutPassthrough(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	compat := &decisionsCaptureExecutor{provider: "openai-compatible-zz"}
+	chat := &decisionsCaptureExecutor{provider: "claude"}
+	h := newDecisionsTestHandler(t, compat, "decisions-auth-mixed-compat")
+	h.AuthManager.RegisterExecutor(chat)
+	chatAuth := &coreauth.Auth{ID: "decisions-auth-mixed-claude", Provider: chat.Identifier(), Status: coreauth.StatusActive}
+	if _, err := h.AuthManager.Register(context.Background(), chatAuth); err != nil {
+		t.Fatalf("Register auth: %v", err)
+	}
+	registry.GetGlobalRegistry().RegisterClient(chatAuth.ID, chatAuth.Provider, []*registry.ModelInfo{{ID: "gpt-6-luna"}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(chatAuth.ID) })
+	router := gin.New()
+	router.POST("/v1/decisions", h.Decisions)
+
+	for range 4 {
+		req := httptest.NewRequest(http.MethodPost, "/v1/decisions", strings.NewReader(`{"model":"gpt-6-luna","input":"hi","questions":[{"type":"predicate","id":"q"}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		resp := httptest.NewRecorder()
+		router.ServeHTTP(resp, req)
+		if resp.Code != http.StatusOK {
+			t.Fatalf("status = %d, body=%s", resp.Code, resp.Body.String())
+		}
+	}
+	if compat.calls != 4 || compat.alt != handlers.DecisionsPassthroughAlt || chat.calls != 0 {
+		t.Fatalf("compatible calls=%d alt=%q, claude calls=%d", compat.calls, compat.alt, chat.calls)
 	}
 }
 
