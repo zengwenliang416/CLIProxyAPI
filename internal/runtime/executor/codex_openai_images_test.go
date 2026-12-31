@@ -9,6 +9,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -682,6 +683,124 @@ func TestCodexExecutorDirectOpenAIImageEditUsesImagesEditEndpointForMultipart(t 
 	maskURL := ojson.GetBytes(gotBody, "mask.image_url").String()
 	if !strings.Contains(maskURL, ";base64,bWFzay1kYXRh") {
 		t.Fatalf("mask.image_url = %q, want mask-data data URL; body=%s", maskURL, string(gotBody))
+	}
+}
+
+func TestCodexExecutorDirectOpenAIImageEditMultipartMarkup(t *testing.T) {
+	const (
+		imageDataURL  = "data:application/octet-stream;base64,cG5nLWRhdGE="
+		maskDataURL   = "data:application/octet-stream;base64,bWFzay1kYXRh"
+		markupDataURL = "data:application/octet-stream;base64,bWFya3VwLWRhdGE="
+	)
+	tests := []struct {
+		name       string
+		fields     map[string]string
+		files      map[string]string
+		wantMask   map[string]any
+		wantMarkup map[string]any
+	}{
+		{
+			name:       "markup file",
+			files:      map[string]string{"markup": "markup-data"},
+			wantMarkup: map[string]any{"image_url": markupDataURL},
+		},
+		{
+			name:       "markup image_url field",
+			fields:     map[string]string{"markup[image_url]": "https://example.com/markup.png"},
+			wantMarkup: map[string]any{"image_url": "https://example.com/markup.png"},
+		},
+		{
+			name:       "markup file_id field",
+			fields:     map[string]string{"markup[file_id]": "file-markup123"},
+			wantMarkup: map[string]any{"file_id": "file-markup123"},
+		},
+		{
+			name: "no mask or markup",
+		},
+		{
+			name:     "mask file only",
+			files:    map[string]string{"mask": "mask-data"},
+			wantMask: map[string]any{"image_url": maskDataURL},
+		},
+		{
+			name:       "mask and markup files",
+			files:      map[string]string{"mask": "mask-data", "markup": "markup-data"},
+			wantMask:   map[string]any{"image_url": maskDataURL},
+			wantMarkup: map[string]any{"image_url": markupDataURL},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var body bytes.Buffer
+			writer := multipart.NewWriter(&body)
+			fields := map[string]string{"model": "gpt-image-2", "prompt": "Apply the marked changes"}
+			for key, value := range tt.fields {
+				fields[key] = value
+			}
+			for key, value := range fields {
+				if errWrite := writer.WriteField(key, value); errWrite != nil {
+					t.Fatalf("write %s field: %v", key, errWrite)
+				}
+			}
+			files := map[string]string{"image": "png-data"}
+			for key, value := range tt.files {
+				files[key] = value
+			}
+			for key, value := range files {
+				part, errCreate := writer.CreateFormFile(key, key+".png")
+				if errCreate != nil {
+					t.Fatalf("create %s file: %v", key, errCreate)
+				}
+				if _, errWrite := part.Write([]byte(value)); errWrite != nil {
+					t.Fatalf("write %s file: %v", key, errWrite)
+				}
+			}
+			if errClose := writer.Close(); errClose != nil {
+				t.Fatalf("close multipart writer: %v", errClose)
+			}
+
+			var gotBody []byte
+			var errRead error
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotBody, errRead = io.ReadAll(r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"created":1713833628,"data":[{"b64_json":"AA=="}]}`))
+			}))
+			defer server.Close()
+
+			opts := codexOpenAIImageTestOptions(codexImagesEditsPath, false)
+			opts.Headers = http.Header{"Content-Type": []string{writer.FormDataContentType()}}
+			_, errExecute := NewCodexExecutor(&config.Config{}).Execute(context.Background(), newCodexOpenAIImageTestAuth(server.URL), cliproxyexecutor.Request{
+				Model:   "gpt-image-2",
+				Payload: body.Bytes(),
+			}, opts)
+			if errExecute != nil {
+				t.Fatalf("Execute() error = %v", errExecute)
+			}
+			if errRead != nil {
+				t.Fatalf("read body: %v", errRead)
+			}
+
+			want := map[string]any{
+				"model":  "gpt-image-2",
+				"prompt": "Apply the marked changes",
+				"images": []any{map[string]any{"image_url": imageDataURL}},
+			}
+			if tt.wantMask != nil {
+				want["mask"] = tt.wantMask
+			}
+			if tt.wantMarkup != nil {
+				want["markup"] = tt.wantMarkup
+			}
+			var got map[string]any
+			if errUnmarshal := json.Unmarshal(gotBody, &got); errUnmarshal != nil {
+				t.Fatalf("unmarshal body: %v; body=%s", errUnmarshal, string(gotBody))
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("body = %v, want %v", got, want)
+			}
+		})
 	}
 }
 

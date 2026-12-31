@@ -711,6 +711,14 @@ func codexRewriteOpenAIImageEditMultipartToJSON(payload []byte, model string, bo
 		_ = doc.Set("mask.image_url", dataURL)
 	}
 
+	if markupFiles := form.File["markup"]; len(markupFiles) > 0 && markupFiles[0] != nil {
+		dataURL, errData := codexMultipartFileToDataURL(markupFiles[0])
+		if errData != nil {
+			return nil, "", errData
+		}
+		_ = doc.Set("markup.image_url", dataURL)
+	}
+
 	imageFiles := codexMultipartImageFiles(form)
 	if existingImages := doc.Get("images"); !existingImages.Exists() || existingImages.IsArray() {
 		existingItems := existingImages.Array()
@@ -802,6 +810,10 @@ func codexOpenAIImageEditFormJSONPath(key string) string {
 		return "mask.file_id"
 	case "mask[image_url]":
 		return "mask.image_url"
+	case "markup[file_id]":
+		return "markup.file_id"
+	case "markup[image_url]":
+		return "markup.image_url"
 	default:
 		return key
 	}
