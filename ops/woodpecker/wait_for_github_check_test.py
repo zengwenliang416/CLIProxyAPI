@@ -52,15 +52,22 @@ def jobs(*items):
 
 class GateTest(unittest.TestCase):
     def gate(self, run_responses, job_responses=None, **env):
-        """Serve each response list in order, repeating its last entry."""
+        """Serve each response list in order, repeating its last entry.
+
+        Jobs are keyed by (run ID, attempt). Like GitHub, the server answers a
+        repeated URL from its cache.
+        """
+        cache = {}
         routes = {RUNS: list(run_responses)}
-        for run_id, responses in (job_responses or {}).items():
-            routes[f"/repos/{REPO}/actions/runs/{run_id}/jobs"] = list(responses)
+        for (run_id, attempt), responses in (job_responses or {}).items():
+            routes[f"/repos/{REPO}/actions/runs/{run_id}/attempts/{attempt}/jobs"] = list(responses)
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
-                queue = routes.get(urlsplit(self.path).path, [(404, {})])
-                status, body = queue.pop(0) if len(queue) > 1 else queue[0]
+                if self.path not in cache:
+                    queue = routes.get(urlsplit(self.path).path, [(404, {})])
+                    cache[self.path] = queue.pop(0) if len(queue) > 1 else queue[0]
+                status, body = cache[self.path]
                 payload = body if isinstance(body, bytes) else json.dumps(body).encode()
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(payload)))
@@ -102,13 +109,13 @@ class GateTest(unittest.TestCase):
         self.assertNotIn("passed", result.stdout)
 
     def test_success_is_allowed(self):
-        self.assert_allowed(self.gate([runs(run())], {1: [jobs(job("success"))]}))
+        self.assert_allowed(self.gate([runs(run())], {(1, 1): [jobs(job("success"))]}))
 
     def test_waits_for_run_to_appear_and_finish(self):
         self.assert_allowed(
             self.gate(
                 [runs(), runs(run(status="in_progress")), runs(run())],
-                {1: [jobs(job("success"))]},
+                {(1, 1): [jobs(job("success"))]},
                 GATE_APPEAR_SECONDS="10",
                 GATE_MAX_WAIT_SECONDS="20",
             )
@@ -120,16 +127,16 @@ class GateTest(unittest.TestCase):
             "action_required", "stale", "startup_failure", None,
         ):
             with self.subTest(conclusion=conclusion):
-                result = self.gate([runs(run())], {1: [jobs(job(conclusion))]})
+                result = self.gate([runs(run())], {(1, 1): [jobs(job(conclusion))]})
                 self.assert_blocked(result, "concluded as")
 
     def test_missing_run_is_blocked(self):
         self.assert_blocked(self.gate([runs()]), "no matching workflow run found")
 
     def test_run_without_the_job_is_blocked(self):
-        self.assert_blocked(self.gate([runs(run())], {1: [jobs()]}), "has no predeploy-test job")
+        self.assert_blocked(self.gate([runs(run())], {(1, 1): [jobs()]}), "has no predeploy-test job")
         other = jobs(job("success", name="build"))
-        self.assert_blocked(self.gate([runs(run())], {1: [other]}), "has no predeploy-test job")
+        self.assert_blocked(self.gate([runs(run())], {(1, 1): [other]}), "has no predeploy-test job")
 
     def test_unfinished_run_times_out(self):
         for status in ("queued", "in_progress", "waiting"):
@@ -146,20 +153,20 @@ class GateTest(unittest.TestCase):
             "head_branch": "feature",
         }.items():
             with self.subTest(field=field):
-                result = self.gate([runs(run(**{field: value}))], {1: [jobs(job("success"))]})
+                result = self.gate([runs(run(**{field: value}))], {(1, 1): [jobs(job("success"))]})
                 self.assert_blocked(result, "no matching workflow run found")
 
     def test_api_errors_are_blocked(self):
         for status in (301, 403, 404, 429, 500, 502):
             with self.subTest(status=status):
                 self.assert_blocked(self.gate([(status, {})]), f"HTTP {status}")
-        self.assert_blocked(self.gate([runs(run())], {1: [(500, {})]}), "HTTP 500")
+        self.assert_blocked(self.gate([runs(run())], {(1, 1): [(500, {})]}), "HTTP 500")
 
     def test_malformed_responses_are_blocked(self):
         for body in (b"", b"not json", {}, {"workflow_runs": None}):
             with self.subTest(body=body):
                 self.assert_blocked(self.gate([(200, body)]), "unexpected workflow run list")
-        self.assert_blocked(self.gate([runs(run())], {1: [(200, {})]}), "unexpected job list")
+        self.assert_blocked(self.gate([runs(run())], {(1, 1): [(200, {})]}), "unexpected job list")
 
     def test_unreachable_api_is_blocked(self):
         result = self.gate([runs()], GATE_API_URL="http://127.0.0.1:1")
@@ -169,17 +176,18 @@ class GateTest(unittest.TestCase):
         old_then_new = [runs(run(2), run(1))]
         passed, failed = jobs(job("success")), jobs(job("failure"))
         new_failed, new_passed = jobs(job("failure", run_id=2)), jobs(job("success", run_id=2))
-        self.assert_blocked(self.gate(old_then_new, {1: [passed], 2: [new_failed]}), "failure")
-        self.assert_allowed(self.gate(old_then_new, {1: [failed], 2: [new_passed]}))
+        self.assert_blocked(self.gate(old_then_new, {(1, 1): [passed], (2, 1): [new_failed]}), "failure")
+        self.assert_allowed(self.gate(old_then_new, {(1, 1): [failed], (2, 1): [new_passed]}))
 
     def test_rerun_of_a_failed_run_waits_for_the_new_attempt(self):
         rerun = [runs(run(status="in_progress", run_attempt=2)), runs(run(run_attempt=2))]
-        self.assert_allowed(self.gate(rerun, {1: [jobs(job("success"))]}))
-        self.assert_blocked(self.gate(rerun, {1: [jobs(job("failure"))]}), "failure")
+        passed, failed = [jobs(job("success"))], [jobs(job("failure"))]
+        self.assert_allowed(self.gate(rerun, {(1, 1): failed, (1, 2): passed}))
+        self.assert_blocked(self.gate(rerun, {(1, 1): passed, (1, 2): failed}), "failure")
 
-    def test_rerun_started_between_requests_is_not_allowed_early(self):
-        racing = [jobs(job(None, status="in_progress")), jobs(job("failure"))]
-        self.assert_blocked(self.gate([runs(run())], {1: racing}), "failure")
+    def test_unfinished_job_in_a_completed_run_is_not_allowed_early(self):
+        settling = [jobs(job(None, status="in_progress")), jobs(job("failure"))]
+        self.assert_blocked(self.gate([runs(run())], {(1, 1): settling}), "failure")
 
     def test_invalid_settings_are_blocked(self):
         self.assert_blocked(self.gate([runs()], CI_COMMIT_SHA="abc"), "full Git SHA")

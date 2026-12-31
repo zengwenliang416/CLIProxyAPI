@@ -30,6 +30,8 @@ work_dir="$(mktemp -d)"
 trap 'rm -rf "${work_dir}"' EXIT
 response="${work_dir}/response.json"
 
+# GitHub serves public API responses from a shared cache for up to 60 seconds and
+# ignores request cache headers, so only a unique URL returns the current state.
 fetch() {
   local http_status
   http_status="$(
@@ -38,7 +40,7 @@ fetch() {
       --header 'X-GitHub-Api-Version: 2022-11-28' \
       --dump-header "${work_dir}/headers" \
       --output "${response}" --write-out '%{http_code}' \
-      "${GATE_API_URL}/repos/${GATE_REPOSITORY}/actions/$1"
+      "${GATE_API_URL}/repos/${GATE_REPOSITORY}/actions/$1&nonce=$(date +%s)-$$-${RANDOM}"
   )" || fail "GitHub API request failed: $1"
   if [[ "${http_status}" != 200 ]]; then
     grep -i '^x-ratelimit-' "${work_dir}/headers" || true
@@ -87,7 +89,7 @@ while true; do
     continue
   fi
 
-  fetch "runs/${run_id}/jobs?filter=latest&per_page=100"
+  fetch "runs/${run_id}/attempts/${run_attempt}/jobs?per_page=100"
   job="$(
     jq -er \
       --arg sha "${CI_COMMIT_SHA}" \
