@@ -1,0 +1,45 @@
+name: predeploy-test
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  predeploy-test:
+    name: predeploy-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    container:
+      image: golang:1.26.10-bookworm@sha256:632dff7351799a5a9954a48dc06670ade72ee44e8c351cdc0e5a57af2fea21af
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test
+        run: go test ./...
+      - name: Build
+        run: |
+          go build -buildvcs=false -o test-output ./cmd/server
+          test -x test-output
+
+  deploy-gate-test:
+    name: deploy-gate-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    container:
+      image: docker:29-cli
+    steps:
+      - name: Install gate dependencies
+        run: apk add --no-cache bash curl jq python3
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test the deployment gate
+        run: python3 ops/woodpecker/wait_for_github_check_test.py -v
