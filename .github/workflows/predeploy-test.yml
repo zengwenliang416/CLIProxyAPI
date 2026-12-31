@@ -21,6 +21,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Trust the workspace owned by the runner user
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: Test
         run: go test ./...
       - name: Build
